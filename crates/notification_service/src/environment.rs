@@ -7,28 +7,23 @@
 */
 #![allow(clippy::expect_used)]
 
-use crate::common::types::{DeliveryGuarantee, DeliveryMode, TokenOrigin};
-use reqwest::Url;
+use crate::common::types::{DeliveryGuarantee, DeliveryMode};
 use serde::Deserialize;
 use shared::redis::types::{RedisConnectionPool, RedisSettings};
 use shared::tools::logger::LoggerConfig;
-use std::{collections::HashMap, num::NonZeroU32, sync::Arc, time::Duration};
+use std::{num::NonZeroU32, sync::Arc, time::Duration};
+use tokio::sync::watch;
+use tracing::error;
 
-#[derive(Debug, Deserialize, Clone)]
-pub struct InternalAuthConfig {
-    #[serde(deserialize_with = "deserialize_url")]
-    pub auth_url: Url,
-    pub auth_api_key: String,
-    pub auth_token_expiry: u32,
-}
+/// Same HS256 key the API uses for `REALTIME_SESSION_SECRET`.
+pub const NOTIFICATION_SESSION_SECRET_ENV: &str = "REALTIME_SESSION_SECRET";
+/// Same bearer the API worker sends as `INTERNAL_SERVICE_CREDENTIAL`.
+pub const INTERNAL_CREDENTIAL_ENV: &str = "INTERNAL_SERVICE_CREDENTIAL";
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct AppConfig {
     pub grpc_port: u16,
     pub http_server_port: u16,
-    pub internal_auth_cfg: HashMap<TokenOrigin, InternalAuthConfig>,
-    #[serde(deserialize_with = "deserialize_url")]
-    pub driver_api_base_url: Url,
     pub logger_cfg: LoggerConfig,
     pub redis_cfg: RedisSettings,
     pub retry_delay_millis: u64,
@@ -40,15 +35,15 @@ pub struct AppConfig {
     pub delivery_mode: DeliveryMode,
     pub stale_disconnect_guard: bool,
     pub delivery_guarantee: DeliveryGuarantee,
-    pub max_delivery_attempts: Option<NonZeroU32>,
+    pub max_delivery_attempts: u32,
     pub single_connection_eviction: bool,
 }
 
 #[derive(Clone)]
 pub struct AppState {
     pub redis_pool: Arc<RedisConnectionPool>,
-    pub internal_auth_cfg: HashMap<TokenOrigin, InternalAuthConfig>,
-    pub driver_api_base_url: Url,
+    pub notification_session_secret: Option<Arc<str>>,
+    pub internal_credential: Option<Arc<str>>,
     pub retry_delay_millis: u64,
     pub sweep_delay_millis: u64,
     pub expired_cleanup_delay_millis: u64,
@@ -62,14 +57,8 @@ pub struct AppState {
     pub request_timeout_seconds: Duration,
     pub stale_disconnect_guard: bool,
     pub single_connection_eviction: bool,
-}
-
-fn deserialize_url<'de, D>(deserializer: D) -> Result<Url, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let s: String = Deserialize::deserialize(deserializer)?;
-    Url::parse(&s).map_err(serde::de::Error::custom)
+    pub shutdown_tx: watch::Sender<bool>,
+    pub shutdown_rx: watch::Receiver<bool>,
 }
 
 pub fn redis_settings_from_env(mut redis_cfg: RedisSettings) -> RedisSettings {
@@ -145,17 +134,40 @@ impl AppState {
             "REQUEST_TIMEOUT_SECONDS",
             app_config.request_timeout_seconds,
         );
+        let notification_session_secret = optional_secret(NOTIFICATION_SESSION_SECRET_ENV);
+        let internal_credential = optional_secret(INTERNAL_CREDENTIAL_ENV);
+        if notification_session_secret.is_none() {
+            error!(
+                "{} is unset; doctor streams will be rejected",
+                NOTIFICATION_SESSION_SECRET_ENV
+            );
+        }
+        if internal_credential.is_none() {
+            error!(
+                "{} is unset; POST /internal/v1/notifications/batch will fail closed",
+                INTERNAL_CREDENTIAL_ENV
+            );
+        }
+        let max_delivery_attempts = NonZeroU32::new(app_config.max_delivery_attempts);
+        if app_config.delivery_guarantee == DeliveryGuarantee::AtLeastOnce
+            && max_delivery_attempts.is_none()
+        {
+            panic!(
+                "[Notification Service Error] - max_delivery_attempts must be > 0 when delivery is AtLeastOnce"
+            );
+        }
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         AppState {
             redis_pool,
-            internal_auth_cfg: app_config.internal_auth_cfg,
-            driver_api_base_url: app_config.driver_api_base_url,
+            notification_session_secret,
+            internal_credential,
             retry_delay_millis,
             sweep_delay_millis,
             expired_cleanup_delay_millis: app_config.expired_cleanup_delay_millis,
             delivery_mode,
             delivery_guarantee: app_config.delivery_guarantee,
-            max_delivery_attempts: app_config.max_delivery_attempts,
+            max_delivery_attempts,
             grpc_port,
             http_server_port: app_config.http_server_port,
             max_shards: app_config.max_shards,
@@ -163,6 +175,39 @@ impl AppState {
             request_timeout_seconds: Duration::from_secs(request_timeout_seconds),
             stale_disconnect_guard: app_config.stale_disconnect_guard,
             single_connection_eviction: app_config.single_connection_eviction,
+            shutdown_tx,
+            shutdown_rx,
         }
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown_rx.borrow()
+    }
+}
+
+fn optional_secret(key: &str) -> Option<Arc<str>> {
+    env_raw(key).map(Arc::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_config_keeps_pubsub_at_least_once_delivery() {
+        let path = format!(
+            "{}/../../dhall-configs/dev/notification_service.dhall",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let cfg = serde_dhall::from_file(path)
+            .parse::<AppConfig>()
+            .expect("notification_service.dhall must load");
+        assert_eq!(cfg.max_shards, 128);
+        assert_eq!(cfg.delivery_mode, DeliveryMode::Pubsub);
+        assert_eq!(cfg.delivery_guarantee, DeliveryGuarantee::AtLeastOnce);
+        assert_eq!(cfg.max_delivery_attempts, 5);
+        assert_eq!(cfg.sweep_delay_millis, 30_000);
+        assert!(cfg.stale_disconnect_guard);
+        assert!(cfg.single_connection_eviction);
     }
 }

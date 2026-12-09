@@ -101,6 +101,15 @@ pub static DELIVERED_NOTIFICATIONS: once_cell::sync::Lazy<IntCounterVec> =
         .expect("Failed to register delivered notifications metrics")
     });
 
+pub static NOTIFICATION_HEARTBEATS: once_cell::sync::Lazy<IntCounter> =
+    once_cell::sync::Lazy::new(|| {
+        register_int_counter!(
+            "notification_heartbeats_total",
+            "Explicit StreamPayload heartbeats. An empty ack id is not a heartbeat."
+        )
+        .expect("Failed to register notification heartbeats")
+    });
+
 pub static UNMATCHED_ACKS: once_cell::sync::Lazy<IntCounter> = once_cell::sync::Lazy::new(|| {
     register_int_counter!(
         "unmatched_acks_total",
@@ -282,6 +291,11 @@ pub fn prometheus_metrics() -> PrometheusMetrics {
         .registry
         .register(Box::new(DELIVERED_NOTIFICATIONS.to_owned()))
         .expect("Failed to register delivered notifications metrics");
+
+    prometheus
+        .registry
+        .register(Box::new(NOTIFICATION_HEARTBEATS.to_owned()))
+        .expect("Failed to register notification heartbeats");
 
     prometheus
         .registry

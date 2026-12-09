@@ -168,6 +168,7 @@ async fn hold_stream(
                     if ack_tx
                         .send(NotificationAck {
                             id: payload.id.clone(),
+                            heartbeat: false,
                         })
                         .await
                         .is_err()

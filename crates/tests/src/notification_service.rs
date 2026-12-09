@@ -262,6 +262,7 @@ mod tests {
                     info!("Got Notification : {:?}", notification);
                     tx.send(notification_service::NotificationAck {
                         id: notification.id,
+                        heartbeat: false,
                     })
                     .await?;
                 }

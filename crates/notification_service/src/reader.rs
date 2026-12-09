@@ -19,7 +19,7 @@ use crate::{
     redis::{
         commands::{
             claim_client_owner, clean_up_notifications_batch, publish_client_connect,
-            read_client_notification, read_client_notifications,
+            read_client_notification, read_client_notifications, refresh_client_owner_if_self,
         },
         keys::*,
         types::NotificationData,
@@ -394,50 +394,90 @@ async fn client_reciever(
                     });
                 }
                 Entry::Occupied(mut occupied) => {
-                    match (&mut occupied.get_mut().sessions, session_id) {
-                        (SessionMap::Multi(sessions), Some(session_id)) => {
-                            sessions.insert(session_id, (client_tx, active_notification));
+                    let doctor_stream = session_id.is_none();
+                    let replacing_single = doctor_stream
+                        && matches!(&occupied.get().sessions, SessionMap::Single(_));
+                    if replacing_single {
+                        CLIENT_SLOT_EVENTS.with_label_values(&["replaced"]).inc();
+                        install_replacement_stream(
+                            occupied.get_mut(),
+                            stream_token,
+                            connected_at,
+                            client_tx,
+                            active_notification,
+                        );
+                    } else {
+                        match (&mut occupied.get_mut().sessions, session_id) {
+                            (SessionMap::Multi(sessions), Some(session_id)) => {
+                                sessions.insert(session_id, (client_tx, active_notification));
+                            }
+                            (sessions @ SessionMap::Multi(_), None) => {
+                                count_unacked_on_close(sessions);
+                                *sessions = SessionMap::Single((
+                                    stream_token,
+                                    connected_at,
+                                    client_tx,
+                                    active_notification,
+                                ));
+                            }
+                            (sessions @ SessionMap::Single(_), Some(session_id)) => {
+                                count_unacked_on_close(sessions);
+                                let mut map = FxHashMap::default();
+                                map.insert(session_id, (client_tx, active_notification));
+                                *sessions = SessionMap::Multi(map);
+                            }
+                            (SessionMap::Single(_), None) => {}
                         }
-                        (sessions @ SessionMap::Multi(_), None) => {
-                            count_unacked_on_close(sessions);
-                            *sessions = SessionMap::Single((
-                                stream_token,
-                                connected_at,
-                                client_tx,
-                                active_notification,
-                            ));
-                        }
-                        (sessions @ SessionMap::Single(_), Some(session_id)) => {
-                            count_unacked_on_close(sessions);
-                            let mut map = FxHashMap::default();
-                            map.insert(session_id, (client_tx, active_notification));
-                            *sessions = SessionMap::Multi(map);
-                        }
-                        (sessions @ SessionMap::Single(_), None) => {
-                            CLIENT_SLOT_EVENTS.with_label_values(&["replaced"]).inc();
-                            count_unacked_on_close(sessions);
-                            *sessions = SessionMap::Single((
-                                stream_token,
-                                connected_at,
-                                client_tx,
-                                active_notification,
-                            ));
-                        }
+                    }
+                    if doctor_stream {
+                        // AtLeastOnce leaves the Redis entry until ack. A replacement stream has to
+                        // read from the start or that unacked offer is skipped.
+                        replay_unacked_on_single_replace(occupied.get_mut());
                     }
                 }
             }
 
             measure_latency_duration!("client_reciever_clients_tx_write", start);
 
-            if let (Some(claim), true) = (connect_claim, is_single_session) {
+            if let (Some(claim), true) = (connect_claim.clone(), is_single_session) {
                 let message = ClientConnectMessage {
                     client_id: client_id.clone(),
                     instance_id: (*claim.instance_id).clone(),
                     connected_at,
                 };
                 let redis_pool = redis_pool.clone();
+                let clients_tx = clients_tx.clone();
+                let refresh_client_id = client_id.clone();
+                let instance_id = claim.instance_id.clone();
+                let owner_ttl = claim.owner_ttl;
                 tokio::spawn(async move {
-                    notify_previous_owner(&redis_pool, message, claim.owner_ttl).await;
+                    notify_previous_owner(&redis_pool, message, owner_ttl).await;
+                    // The owner key used to die with the 60s stream cap. Refresh it so a later
+                    // connection can still evict this long-lived stream instead of splitting delivery.
+                    let refresh_every = (owner_ttl / 3).max(Duration::from_secs(5));
+                    loop {
+                        sleep(refresh_every).await;
+                        if !session_still_owned(&clients_tx, &refresh_client_id, stream_token) {
+                            break;
+                        }
+                        match refresh_client_owner_if_self(
+                            &redis_pool,
+                            &refresh_client_id,
+                            &instance_id,
+                            owner_ttl,
+                        )
+                        .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(err) => {
+                                error!(
+                                    "[Notification Service Error] - refresh_client_owner_if_self : {}",
+                                    err
+                                );
+                            }
+                        }
+                    }
                 });
             }
 
@@ -1216,12 +1256,56 @@ async fn active_notification_looper(
     }
 }
 
+fn session_still_owned(
+    clients_tx: &ReaderMap,
+    client_id: &ClientId,
+    stream_token: StreamToken,
+) -> bool {
+    clients_tx.get(client_id).is_some_and(|entry| {
+        matches!(
+            &entry.value().sessions,
+            SessionMap::Single((token, _, _, _)) if *token == stream_token
+        )
+    })
+}
+
+fn replay_unacked_on_single_replace(entry: &ClientEntry) {
+    *entry.last_read_id.lock() = StreamEntry::default();
+}
+
+fn install_replacement_stream(
+    entry: &mut ClientEntry,
+    stream_token: StreamToken,
+    connected_at: DateTime<Utc>,
+    client_tx: ClientTx,
+    active_notification: Arc<Mutex<ActiveNotification>>,
+) {
+    count_unacked_on_close(&entry.sessions);
+    entry.sessions = SessionMap::Single((
+        stream_token,
+        connected_at,
+        client_tx,
+        active_notification,
+    ));
+    replay_unacked_on_single_replace(entry);
+}
+
+pub fn disconnect_all_streams(clients_tx: &ReaderMap, parked_streams: &ParkedStreams) {
+    let client_ids: Vec<ClientId> = clients_tx.iter().map(|entry| entry.key().clone()).collect();
+    for client_id in client_ids {
+        if let Some((_, entry)) = clients_tx.remove(&client_id) {
+            count_unacked_on_close(&entry.sessions);
+        }
+    }
+    parked_streams.clear();
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_notification_reader(
     read_notification_rx: Receiver<(ClientId, SenderType, DateTime<Utc>)>,
-    graceful_termination_signal_rx: sync::oneshot::Receiver<()>,
     redis_pool: Arc<RedisConnectionPool>,
     clients_tx: Arc<ReaderMap>,
+    parked_streams: Arc<ParkedStreams>,
     retry_delay_millis: u64,
     sweep_delay_millis: u64,
     expired_cleanup_delay_millis: u64,
@@ -1236,8 +1320,6 @@ pub async fn run_notification_reader(
         instance_id: Arc::new(InstanceId::generate()),
         owner_ttl,
     });
-    let parked_streams: Arc<ParkedStreams> =
-        Arc::new(DashMap::with_hasher(FxBuildHasher::default()));
 
     info!(
         "[Notification Service] - delivery_mode: {}, delivery_guarantee: {}, push_cap: {:?}, sweep_delay: {}ms, retry_delay: {}ms, max_shards: {}, stale_disconnect_guard: {}, single_connection_eviction: {:?}",
@@ -1322,9 +1404,6 @@ pub async fn run_notification_reader(
         res = optional_task(client_connect_task) => {
             error!("[Notification Service Error] - [CLIENT_CONNECT_TASK] : {}", res);
         },
-        _ = graceful_termination_signal_rx => {
-            error!("[Notification Service Error] - [GRACEFUL_SHUT_DOWN]");
-        }
     );
 }
 
@@ -1395,6 +1474,25 @@ mod tests {
     async fn entry_appended_at_connect_millisecond_is_live() {
         let payload = pushed_payload("2000-5", 2000).await;
         assert!(!payload.replayed);
+    }
+
+    #[test]
+    fn replacing_a_single_session_rewinds_the_read_cursor() {
+        let entry = ClientEntry {
+            shard: Shard(0),
+            last_read_id: Mutex::new(StreamEntry("8-1".to_string())),
+            sessions: SessionMap::Single((
+                StreamToken::next(),
+                Utc::now(),
+                {
+                    let (client_tx, _client_rx) = sync::mpsc::channel(1);
+                    client_tx
+                },
+                Arc::new(Mutex::new(ActiveNotification::default())),
+            )),
+        };
+        replay_unacked_on_single_replace(&entry);
+        assert_eq!(entry.last_read_id.lock().inner(), "0-0");
     }
 
     fn reader_map_with_client(client_id: &ClientId) -> Arc<ReaderMap> {
@@ -1694,10 +1792,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_disconnect_still_evicts_when_unguarded() {
+    async fn stale_disconnect_keeps_the_replacement_when_guarded() {
         let client_id = ClientId("c1".to_string());
         let stale = StreamToken::next();
-        let clients_tx = reader_map_owned_by(&client_id, StreamToken::next());
+        let replacement = StreamToken::next();
+        let clients_tx = reader_map_owned_by(&client_id, stale);
+        {
+            let mut entry = clients_tx.get_mut(&client_id).expect("original stream");
+            *entry.last_read_id.lock() = StreamEntry("9-1".to_string());
+            let (replacement_tx, _replacement_rx) = sync::mpsc::channel(1);
+            install_replacement_stream(
+                entry.value_mut(),
+                replacement,
+                Utc::now(),
+                replacement_tx,
+                Arc::new(Mutex::new(ActiveNotification::default())),
+            );
+            assert_eq!(entry.last_read_id.lock().inner(), "0-0");
+            match &entry.value().sessions {
+                SessionMap::Single((owner, _, _, _)) => assert_eq!(*owner, replacement),
+                SessionMap::Multi(_) => panic!("replacement should own the single slot"),
+            }
+        }
 
         handle_client_disconnection_or_failure(
             clients_tx.clone(),
@@ -1705,11 +1821,15 @@ mod tests {
             &client_id,
             &None,
             stale,
-            false,
+            true,
         )
         .await;
 
-        assert!(clients_tx.get(&client_id).is_none());
+        let entry = clients_tx.get(&client_id).expect("replacement stays");
+        match &entry.value().sessions {
+            SessionMap::Single((owner, _, _, _)) => assert_eq!(*owner, replacement),
+            SessionMap::Multi(_) => panic!("stale disconnect cleared the replacement"),
+        }
     }
 
     fn stream_ids(notifs: &[NotificationData]) -> Vec<String> {

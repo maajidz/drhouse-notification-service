@@ -469,7 +469,7 @@ impl DeliveryPolicy {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationMessage {
     pub stream_id: String,
