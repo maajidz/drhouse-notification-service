@@ -5,6 +5,8 @@ package notification_service;
 // Message for acknowledging notifications
 message NotificationAck {
   string id = 1;
+  // Client liveness. An empty id is not a heartbeat and is ignored.
+  bool heartbeat = 2;
 }
 
 // Message for the entity associated with the notification
@@ -56,10 +58,4 @@ service Notification {
 
   // The RPC method for server side streaming notifications without acknowledgments
   rpc ServerStreamPayload(NotificationAck) returns (stream NotificationPayload);
-
-  rpc QuoteRespond(stream QuoteRequest) returns (stream QuoteResponse);
-
-  rpc QuoteRespondStreamWithId(stream QuoteRequest) returns (stream QuoteResponseWithId);
-
-  rpc QuoteRespondWithId(QuoteRequest) returns (QuoteResponseWithId);
 }

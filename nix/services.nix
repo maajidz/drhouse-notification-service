@@ -107,6 +107,8 @@
         imports = [
           inputs.services-flake.processComposeModules.default
         ];
+        # Separate from location Redis. Memory policy must be noeviction:
+        # evicting stream keys drops offers that have not been acked.
         services.redis-cluster."redis" = {
           enable = true;
         };
